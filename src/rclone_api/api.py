@@ -1,5 +1,6 @@
 import atexit
 import logging
+import os
 import subprocess
 import threading
 import time
@@ -8,12 +9,16 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx2
+import psutil
 
 from . import BINARY_PATH
 from .dto import AsyncJobResponse, ConfigListremotes, CoreStats, CoreVersion, JobList, JobStatus, LsJsonEntry, PubliclinkResponse
 from .exceptions import RcloneConnectionException, RcloneProcessException, RclonePublicLinkNotSupportedException
 
 logger = logging.getLogger(name="rclone_api")
+
+# set in the environment of started rclone processes, to identify processes left over if the owner was killed.
+OWNER_PID_ENV = "RCLONE_BIN_API_OWNER_PID"
 
 
 class RcloneApi:
@@ -54,6 +59,8 @@ class RcloneApi:
             if self.__process:
                 logger.info("RcloneApi already started a rclone instance - skipping.")
                 return
+
+            self._ensure_address_available()
 
             if self.__log_file:
                 logger.debug(f"rclone logging to file {self.__log_file}, setting log level {self.__log_level}")
@@ -102,6 +109,7 @@ class RcloneApi:
                 stderr=subprocess.PIPE,
                 text=True,
                 start_new_session=True,  # for _cleanup
+                env=os.environ | {OWNER_PID_ENV: str(os.getpid())},
             )
 
             logger.info(f"rclone started, cmd={' '.join(self.__process.args)}")  # type: ignore
@@ -128,7 +136,8 @@ class RcloneApi:
                     stderr = self.__process.stderr.read()  # type: ignore
                     raise RuntimeError(f"rclone failed to start (exit={ret}): {stderr.strip()}")
 
-                if ret is None and self.operational():
+                # ensure the started process answers and not another instance listening on the same address
+                if self._get_listening_pid() == self.__process.pid:
                     return
 
                 time.sleep(0.1)
@@ -147,6 +156,53 @@ class RcloneApi:
     # Internal helper
     # -------------------------
 
+    def _get_listening_pid(self) -> int | None:
+        """PID of the rclone instance answering on the address, None if there is no rclone listening."""
+        try:
+            return int(self._post("core/pid", timeout=2)["pid"])
+        except Exception:
+            return None
+
+    def _ensure_address_available(self) -> None:
+        """Terminate an orphaned rclone started by this package before, raise if the address is used by any other rclone."""
+        pid = self._get_listening_pid()
+        if pid is None:
+            return
+
+        if not self._is_orphaned(pid):
+            raise RuntimeError(f"cannot start rclone, address {self.__bind_addr} is already in use by another rclone instance (pid={pid})")
+
+        logger.warning(f"terminating orphaned rclone (pid={pid}), the application that started it did not stop it properly")
+        try:
+            process = psutil.Process(pid)
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except psutil.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+        except psutil.NoSuchProcess:
+            pass  # ended meanwhile
+        except psutil.Error as exc:
+            raise RuntimeError(f"cannot start rclone, failed to terminate orphaned rclone (pid={pid}): {exc}") from exc
+
+    @staticmethod
+    def _is_orphaned(pid: int) -> bool:
+        """True only if the rclone process was started by this package and the process that started it does not exist any more."""
+        try:
+            process = psutil.Process(pid)
+            owner_pid = int(process.environ()[OWNER_PID_ENV])
+        except (psutil.Error, KeyError, ValueError):
+            return False  # not started by this package or cannot be determined
+
+        try:
+            # if the owner is younger than rclone, the PID was reused by an unrelated process.
+            return psutil.Process(owner_pid).create_time() > process.create_time()
+        except psutil.NoSuchProcess:
+            return True
+        except psutil.Error:
+            return False
+
     @staticmethod
     def _valid_fs_remote(fs: str, remote: str):
         # Remote backend: fs ends with ":" → remote must NOT be absolute
@@ -156,16 +212,14 @@ class RcloneApi:
         # Local backend: fs does NOT end with ":" → remote must be absolute
         assert not (not fs.endswith(":") and not Path(fs).is_absolute()), f"fs must be absolute when remote is a local path: {fs=} {remote=}"
 
-    def _post(self, endpoint: str, data: dict[str, Any] | None = None):
-        TIMEOUT = 90
-
+    def _post(self, endpoint: str, data: dict[str, Any] | None = None, timeout: float = 90):
         try:
             res = httpx2.request(
                 url=f"{self.__connect_addr}/{endpoint}",
                 json=data or {},
                 headers={"Content-Type": "application/json"},
                 method="POST",
-                timeout=httpx2.Timeout(TIMEOUT),
+                timeout=httpx2.Timeout(timeout),
             )
             res.raise_for_status()
             response_json = res.json()
@@ -173,7 +227,7 @@ class RcloneApi:
         except httpx2.HTTPStatusError as exc:  # non 200 HTTP codes
             raise RcloneProcessException(error=exc.response.text, input=data, status=exc.response.status_code, path=endpoint) from exc
         except TimeoutError as exc:
-            raise RcloneConnectionException(f"Operation timed out after {TIMEOUT}s. To copy large files consider using _async methods.") from exc
+            raise RcloneConnectionException(f"Operation timed out after {timeout}s. To copy large files consider using _async methods.") from exc
         except Exception as exc:  # all other errors
             raise RcloneConnectionException(f"Issue connecting to rclone RC server, error: {exc}") from exc
         else:

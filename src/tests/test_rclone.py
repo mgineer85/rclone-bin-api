@@ -1,4 +1,6 @@
 import logging
+import subprocess
+import sys
 import time
 from collections.abc import Generator
 from dataclasses import dataclass
@@ -72,6 +74,69 @@ def test_operational_gui():
     ins.stop()
     assert BINARY_PATH.name not in (p.name() for p in psutil.process_iter())
     assert ins.operational() is False
+
+
+def _start_rclone_and_die() -> psutil.Process:
+    """start rclone in another python process that is gone afterwards without stopping rclone, like if it was killed"""
+    code = (
+        "import os; from rclone_api.api import RcloneApi; api = RcloneApi('127.0.0.1:5582'); api.start();"
+        "print(api._get_listening_pid(), flush=True); os._exit(1)"
+    )
+    with subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True) as owner:
+        assert owner.stdout
+        pid = int(owner.stdout.readline())  # read one line only, rclone inherited stdout and keeps it open
+        owner.wait(timeout=10)
+
+    return psutil.Process(pid)
+
+
+def test_start_replaces_orphaned_instance():
+    orphan = _start_rclone_and_die()
+    assert orphan.is_running()
+
+    ins = RcloneApi("127.0.0.1:5582")
+    try:
+        ins.start()
+        assert not orphan.is_running()
+        assert ins._get_listening_pid() not in (None, orphan.pid)
+    finally:
+        ins.stop()
+        if orphan.is_running():
+            orphan.kill()
+
+    assert ins.operational() is False
+
+
+def test_start_fails_if_address_used_by_active_instance():
+    active = RcloneApi("127.0.0.1:5582")
+    active.start()
+    active_pid = active._get_listening_pid()
+
+    try:
+        with pytest.raises(RuntimeError, match=f"already in use by another rclone instance .*{active_pid}"):
+            RcloneApi("127.0.0.1:5582").start()
+
+        assert active._get_listening_pid() == active_pid
+    finally:
+        active.stop()
+
+
+def test_start_does_not_touch_foreign_instance():
+    foreign = subprocess.Popen([str(BINARY_PATH), "rcd", "--rc-no-auth", "--rc-addr=127.0.0.1:5582"], stderr=subprocess.DEVNULL)
+    ins = RcloneApi("127.0.0.1:5582")
+    try:
+        deadline = time.monotonic() + 5
+        while not ins.operational():
+            assert time.monotonic() < deadline, "foreign rclone did not start"
+            time.sleep(0.05)
+
+        with pytest.raises(RuntimeError, match="already in use by another rclone instance"):
+            ins.start()
+
+        assert foreign.poll() is None
+    finally:
+        foreign.terminate()
+        foreign.wait(timeout=5)
 
 
 def test_transfers_status_request(tmp_path: Path):

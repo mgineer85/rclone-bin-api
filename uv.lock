@@ -553,13 +553,13 @@ version = "1.0.8"
 source = { editable = "." }
 dependencies = [
     { name = "httpx2" },
+    { name = "psutil" },
 ]
 
 [package.dev-dependencies]
 dev = [
     { name = "coverage" },
     { name = "poethepoet" },
-    { name = "psutil" },
     { name = "pyrefly" },
     { name = "pytest" },
     { name = "pytest-cov" },
@@ -572,13 +572,15 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "httpx2" }]
+requires-dist = [
+    { name = "httpx2" },
+    { name = "psutil" },
+]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "coverage", extras = ["toml"] },
     { name = "poethepoet" },
-    { name = "psutil" },
     { name = "pyrefly" },
     { name = "pytest" },
     { name = "pytest-cov" },
