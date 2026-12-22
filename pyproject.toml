@@ -34,7 +34,7 @@ dev = [
   "pytest",
   "pytest-cov",
   "coverage[toml]",
-  "pyrefly",
+  "ty",
   "poethepoet",
   "setuptools",
   "wheel",
@@ -47,7 +47,7 @@ dev = [
 # uv does not yet support [tool.pdm.scripts], so we skip this for now... https://github.com/astral-sh/uv/issues/5903
 [tool.poe.tasks]
 lint = [
-  { cmd = "uv run pyrefly check" },
+  { cmd = "uv run ty check" },
   { cmd = "uv run ruff check" },
   { cmd = "uv run ruff format --check" },
 ]
@@ -66,8 +66,8 @@ build = [
 ]
 
 
-[tool.pyrefly]
-project-excludes = ["experimental/**"]
+[tool.ty.src]
+exclude = ["experimental/**"]
 
 
 [tool.ruff]
