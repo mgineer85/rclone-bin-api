@@ -8,6 +8,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/ruff-action@v4.0.0
-      - run: ruff check
+      - name: Set up Python and uv
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          python-version: '3.14'
+          enable-cache: true
+      - name: install the project
+        run: |
+          uv sync --all-extras --dev
+      - name: Run linter
+        run: |
+          uv run poe lint
       
